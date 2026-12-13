@@ -1,5 +1,5 @@
 import Link from 'next/link';
-import { FileDown, Image as ImageIcon, FileImage, Maximize2, FileCode2 } from 'lucide-react';
+import { FileDown, Image as ImageIcon, FileImage, Maximize2, FileCode2, Camera } from 'lucide-react';
 
 const TOOLS = [
   {
@@ -32,6 +32,12 @@ const TOOLS = [
     href: '/pdf-resize',
     icon: FileCode2,
   },
+  {
+  name: 'Scan to PDF / JPG',
+  desc: 'Capture multiple pages with your camera, auto-crop text, and save as PDF or JPG.',
+  href: '/scan-document',
+  icon: Camera,
+},
 ];
 
 export default function HomePage() {

@@ -11,6 +11,7 @@ const NAV_LINKS = [
   { name: 'PDF to JPG', href: '/pdf-to-jpg' },
   { name: 'JPG to PDF', href: '/jpg-to-pdf' },
   { name: 'PDF Resize', href: '/pdf-resize' },
+  { name: 'Scan Document', href: '/scan-document' },
 ];
 
 export default function Navbar() {
