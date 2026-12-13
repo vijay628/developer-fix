@@ -4,12 +4,14 @@ import { useState, useRef, useEffect, PointerEvent } from 'react';
 import Link from 'next/link';
 import {
   ArrowLeft,
+  ArrowRight,
   Camera,
   Check,
   Download,
   ImagePlus,
   Loader2,
   RotateCcw,
+  RotateCw,
   Sparkles,
   Trash2,
 } from 'lucide-react';
@@ -21,13 +23,18 @@ import {
   SizeUnit,
 } from '@/lib/fileProcessor';
 import {
+  applyScanFilter,
+  CropMode,
   detectDocumentCorners,
   Quad,
+  rotateCanvas90,
+  SCAN_FILTERS,
   ScanFilter,
-  warpAndFilterDocument,
+  warpDocument,
 } from '@/lib/documentScanner';
 
 type CornerKey = keyof Quad;
+type EditorStep = 'idle' | 'crop' | 'filter';
 
 interface ScannedPage {
   id: string;
@@ -39,16 +46,23 @@ export default function ScanDocumentPage() {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const rawCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const warpedCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const filteredCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const cropBoxRef = useRef<HTMLDivElement | null>(null);
 
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
 
-  // Active capture awaiting crop approval
+  // Editor state: idle -> crop -> filter
+  const [step, setStep] = useState<EditorStep>('idle');
   const [capturedUrl, setCapturedUrl] = useState<string | null>(null);
   const [quad, setQuad] = useState<Quad | null>(null);
   const [draggingCorner, setDraggingCorner] = useState<CornerKey | null>(null);
+
+  // Live filter preview state
   const [filter, setFilter] = useState<ScanFilter>('magic');
+  const [filteredPreviewUrl, setFilteredPreviewUrl] = useState<string | null>(null);
+  const [isFiltering, setIsFiltering] = useState(false);
 
   // Saved multi-page scans
   const [pages, setPages] = useState<ScannedPage[]>([]);
@@ -67,7 +81,6 @@ export default function ScanDocumentPage() {
     size: number;
   } | null>(null);
 
-  // Stop camera cleanly if user leaves the page
   useEffect(() => {
     return () => {
       stopCamera();
@@ -107,9 +120,11 @@ export default function ScanDocumentPage() {
 
   function loadCanvasForCropping(canvas: HTMLCanvasElement) {
     rawCanvasRef.current = canvas;
-    const detected = detectDocumentCorners(canvas);
-    setQuad(detected);
-    setCapturedUrl(canvas.toDataURL('image/jpeg', 0.9));
+    warpedCanvasRef.current = null;
+    filteredCanvasRef.current = null;
+    setQuad(detectDocumentCorners(canvas, 'auto'));
+    setCapturedUrl(canvas.toDataURL('image/jpeg', 0.88));
+    setStep('crop');
     setResult(null);
   }
 
@@ -139,7 +154,26 @@ export default function ScanDocumentPage() {
     loadCanvasForCropping(canvas);
   }
 
-  // Interactive 4-corner dragging (works for both touch & mouse)
+  function applyDetectionMode(mode: CropMode | 'full') {
+    if (!rawCanvasRef.current) return;
+    if (mode === 'full') {
+      setQuad({
+        tl: { x: 0.01, y: 0.01 },
+        tr: { x: 0.99, y: 0.01 },
+        br: { x: 0.99, y: 0.99 },
+        bl: { x: 0.01, y: 0.99 },
+      });
+    } else {
+      setQuad(detectDocumentCorners(rawCanvasRef.current, mode));
+    }
+  }
+
+  function handleRotateRaw() {
+    if (!rawCanvasRef.current) return;
+    const rotated = rotateCanvas90(rawCanvasRef.current);
+    loadCanvasForCropping(rotated);
+  }
+
   function handlePointerMove(e: PointerEvent<HTMLDivElement>) {
     if (!draggingCorner || !quad || !cropBoxRef.current) return;
     const rect = cropBoxRef.current.getBoundingClientRect();
@@ -148,14 +182,62 @@ export default function ScanDocumentPage() {
     setQuad((prev) => (prev ? { ...prev, [draggingCorner]: { x: nx, y: ny } } : prev));
   }
 
-  async function confirmCropAndAddPage() {
+  // Run warp once and open Live Filter Preview step
+  function proceedToFilterStep() {
     if (!rawCanvasRef.current || !quad) return;
+    setIsFiltering(true);
+
+    // Yield one frame so the spinner renders smoothly on mobile
+    requestAnimationFrame(() => {
+      const warped = warpDocument(rawCanvasRef.current!, quad);
+      warpedCanvasRef.current = warped;
+      renderFilteredPreview(warped, filter);
+      setStep('filter');
+    });
+  }
+
+  function renderFilteredPreview(warped: HTMLCanvasElement, chosenFilter: ScanFilter) {
+    setIsFiltering(true);
+    requestAnimationFrame(() => {
+      const filtered = applyScanFilter(warped, chosenFilter);
+      filteredCanvasRef.current = filtered;
+      filtered.toBlob(
+        (blob) => {
+          if (blob) {
+            setFilteredPreviewUrl((prev) => {
+              if (prev) URL.revokeObjectURL(prev);
+              return URL.createObjectURL(blob);
+            });
+          }
+          setIsFiltering(false);
+        },
+        'image/jpeg',
+        0.9
+      );
+    });
+  }
+
+  function handleSelectFilter(nextFilter: ScanFilter) {
+    setFilter(nextFilter);
+    if (warpedCanvasRef.current) {
+      renderFilteredPreview(warpedCanvasRef.current, nextFilter);
+    }
+  }
+
+  function handleRotateWarped() {
+    if (!warpedCanvasRef.current) return;
+    const rotated = rotateCanvas90(warpedCanvasRef.current);
+    warpedCanvasRef.current = rotated;
+    renderFilteredPreview(rotated, filter);
+  }
+
+  async function confirmAndKeepPage() {
+    if (!filteredCanvasRef.current) return;
     setIsProcessing(true);
 
     try {
-      const scannedCanvas = warpAndFilterDocument(rawCanvasRef.current, quad, filter);
       const blob = await new Promise<Blob>((resolve) =>
-        scannedCanvas.toBlob((b) => resolve(b!), 'image/jpeg', 0.92)
+        filteredCanvasRef.current!.toBlob((b) => resolve(b!), 'image/jpeg', 0.92)
       );
 
       const pageNumber = pages.length + 1;
@@ -172,12 +254,23 @@ export default function ScanDocumentPage() {
         },
       ]);
 
-      setCapturedUrl(null);
-      setQuad(null);
-      rawCanvasRef.current = null;
+      resetEditor();
     } finally {
       setIsProcessing(false);
     }
+  }
+
+  function resetEditor() {
+    setStep('idle');
+    setCapturedUrl(null);
+    setQuad(null);
+    setFilteredPreviewUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return null;
+    });
+    rawCanvasRef.current = null;
+    warpedCanvasRef.current = null;
+    filteredCanvasRef.current = null;
   }
 
   function removePage(id: string) {
@@ -209,10 +302,12 @@ export default function ScanDocumentPage() {
           size: pdfBlob.size,
         });
       } else {
-        // Export as JPG (single file) or ZIP (multiple pages)
         const perImageTarget =
           useTargetSize && pages.length > 0
-            ? Math.max(10, Math.floor((unit === 'MB' ? targetValue * 1024 : targetValue) / pages.length))
+            ? Math.max(
+                10,
+                Math.floor((unit === 'MB' ? targetValue * 1024 : targetValue) / pages.length)
+              )
             : undefined;
 
         const processPage = async (file: File): Promise<Blob> => {
@@ -268,15 +363,13 @@ export default function ScanDocumentPage() {
         </Link>
 
         <div className="mt-6 rounded-2xl border border-slate-200 bg-white p-6 shadow-sm sm:p-8">
-          <h1 className="text-2xl font-bold text-slate-900">
-            Camera Document Scanner
-          </h1>
+          <h1 className="text-2xl font-bold text-slate-900">Camera Document Scanner</h1>
           <p className="mt-1 text-sm text-slate-600">
-            Scan multiple pages using your camera with auto text-area crop and perspective straightening.
+            Capture multiple pages, auto-detect page or text corners, remove shadows with 6 filters, and save to PDF or JPG.
           </p>
 
-          {/* STEP 1: CAPTURE CONTROLS (when not currently cropping a shot) */}
-          {!capturedUrl && (
+          {/* STEP 1: CAPTURE CONTROLS */}
+          {step === 'idle' && (
             <div className="mt-6 space-y-4">
               {cameraActive ? (
                 <div className="overflow-hidden rounded-xl border border-slate-300 bg-black">
@@ -340,27 +433,45 @@ export default function ScanDocumentPage() {
             </div>
           )}
 
-          {/* STEP 2: AUTO-CROP & 4-CORNER ADJUSTMENT */}
-          {capturedUrl && quad && (
+          {/* STEP 2: 4-CORNER AUTO-CROP & ROTATE */}
+          {step === 'crop' && capturedUrl && quad && (
             <div className="mt-6 space-y-4">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <p className="text-sm font-semibold text-slate-800">
-                  Auto-Crop Detected — Drag corners to fine-tune
+                  1. Adjust Crop Corners
                 </p>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setQuad({
-                      tl: { x: 0.01, y: 0.01 },
-                      tr: { x: 0.99, y: 0.01 },
-                      br: { x: 0.99, y: 0.99 },
-                      bl: { x: 0.01, y: 0.99 },
-                    })
-                  }
-                  className="text-xs font-medium text-blue-600 hover:underline"
-                >
-                  Full Image
-                </button>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => applyDetectionMode('page')}
+                    className="rounded-md bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-blue-100 hover:text-blue-700"
+                  >
+                    Page Edges
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => applyDetectionMode('text')}
+                    className="rounded-md bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-blue-100 hover:text-blue-700"
+                  >
+                    Text Area
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => applyDetectionMode('full')}
+                    className="rounded-md bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-blue-100 hover:text-blue-700"
+                  >
+                    Full
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleRotateRaw}
+                    title="Rotate 90°"
+                    className="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-blue-100 hover:text-blue-700"
+                  >
+                    <RotateCw className="h-3.5 w-3.5" /> Rotate
+                  </button>
+                </div>
               </div>
 
               <div
@@ -374,10 +485,9 @@ export default function ScanDocumentPage() {
                   src={capturedUrl}
                   alt="Captured document"
                   draggable={false}
-                  className="block w-full h-auto"
+                  className="block h-auto w-full"
                 />
 
-                {/* Crop Polygon Overlay */}
                 <svg
                   viewBox="0 0 100 100"
                   preserveAspectRatio="none"
@@ -385,13 +495,12 @@ export default function ScanDocumentPage() {
                 >
                   <polygon
                     points={`${quad.tl.x * 100},${quad.tl.y * 100} ${quad.tr.x * 100},${quad.tr.y * 100} ${quad.br.x * 100},${quad.br.y * 100} ${quad.bl.x * 100},${quad.bl.y * 100}`}
-                    fill="rgba(37, 99, 235, 0.18)"
+                    fill="rgba(37, 99, 235, 0.16)"
                     stroke="#2563eb"
-                    strokeWidth="0.8"
+                    strokeWidth="0.9"
                   />
                 </svg>
 
-                {/* 4 Draggable Corner Handles */}
                 {(['tl', 'tr', 'br', 'bl'] as CornerKey[]).map((key) => (
                   <button
                     key={key}
@@ -405,54 +514,111 @@ export default function ScanDocumentPage() {
                       left: `${quad[key].x * 100}%`,
                       top: `${quad[key].y * 100}%`,
                     }}
-                    className="absolute h-7 w-7 -translate-x-1/2 -translate-y-1/2 cursor-grab rounded-full border-2 border-white bg-blue-600 shadow-md active:scale-125 active:cursor-grabbing"
+                    className="absolute h-8 w-8 -translate-x-1/2 -translate-y-1/2 cursor-grab rounded-full border-2 border-white bg-blue-600/90 shadow-md active:scale-125 active:cursor-grabbing"
                   />
                 ))}
               </div>
 
-              {/* Enhancement Filter */}
-              <div>
-                <label className="mb-2 flex items-center gap-1.5 text-xs font-semibold text-slate-700">
-                  <Sparkles className="h-3.5 w-3.5 text-blue-600" /> Scan Filter
-                </label>
-                <div className="grid grid-cols-3 gap-2">
-                  {[
-                    { id: 'magic' as const, label: 'Magic Document' },
-                    { id: 'bw' as const, label: 'Crisp B&W' },
-                    { id: 'original' as const, label: 'Original Color' },
-                  ].map((f) => (
-                    <button
-                      key={f.id}
-                      type="button"
-                      onClick={() => setFilter(f.id)}
-                      className={`rounded-lg border px-2 py-2 text-xs font-semibold transition ${
-                        filter === f.id
-                          ? 'border-blue-600 bg-blue-600 text-white'
-                          : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
-                      }`}
-                    >
-                      {f.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {/* Approve / Retake */}
               <div className="flex gap-3">
                 <button
                   type="button"
-                  onClick={() => {
-                    setCapturedUrl(null);
-                    setQuad(null);
-                  }}
+                  onClick={resetEditor}
                   className="flex flex-1 items-center justify-center gap-2 rounded-xl border border-slate-300 py-3 text-sm font-semibold text-slate-700 hover:bg-slate-100"
                 >
                   <RotateCcw className="h-4 w-4" /> Retake
                 </button>
                 <button
                   type="button"
-                  disabled={isProcessing}
-                  onClick={confirmCropAndAddPage}
+                  disabled={isFiltering}
+                  onClick={proceedToFilterStep}
+                  className="flex flex-1 items-center justify-center gap-2 rounded-xl bg-blue-600 py-3 text-sm font-semibold text-white hover:bg-blue-700 disabled:bg-slate-300"
+                >
+                  {isFiltering ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <>
+                      Next: Filters <ArrowRight className="h-4 w-4" />
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* STEP 3: LIVE FILTER PREVIEW */}
+          {step === 'filter' && (
+            <div className="mt-6 space-y-4">
+              <div className="flex items-center justify-between">
+                <p className="flex items-center gap-1.5 text-sm font-semibold text-slate-800">
+                  <Sparkles className="h-4 w-4 text-blue-600" /> 2. Choose Scan Filter
+                </p>
+                <button
+                  type="button"
+                  onClick={handleRotateWarped}
+                  className="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-blue-100 hover:text-blue-700"
+                >
+                  <RotateCw className="h-3.5 w-3.5" /> Rotate
+                </button>
+              </div>
+
+              <div className="relative flex min-h-[240px] items-center justify-center overflow-hidden rounded-xl border border-slate-200 bg-slate-100 p-2">
+                {filteredPreviewUrl && (
+                  <img
+                    src={filteredPreviewUrl}
+                    alt="Filtered scan preview"
+                    className={`max-h-[420px] w-auto rounded shadow-sm transition ${
+                      isFiltering ? 'opacity-50' : 'opacity-100'
+                    }`}
+                  />
+                )}
+                {isFiltering && (
+                  <div className="absolute inset-0 flex items-center justify-center">
+                    <Loader2 className="h-7 w-7 animate-spin text-blue-600" />
+                  </div>
+                )}
+              </div>
+
+              {/* 6 Filter Options */}
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                {SCAN_FILTERS.map((f) => {
+                  const active = filter === f.id;
+                  return (
+                    <button
+                      key={f.id}
+                      type="button"
+                      disabled={isFiltering}
+                      onClick={() => handleSelectFilter(f.id)}
+                      className={`rounded-xl border px-3 py-2 text-left transition ${
+                        active
+                          ? 'border-blue-600 bg-blue-600 text-white shadow-sm'
+                          : 'border-slate-200 bg-white text-slate-800 hover:border-blue-400 hover:bg-slate-50'
+                      }`}
+                    >
+                      <div className="text-xs font-bold">{f.label}</div>
+                      <div
+                        className={`text-[11px] ${
+                          active ? 'text-blue-100' : 'text-slate-500'
+                        }`}
+                      >
+                        {f.hint}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="flex gap-3">
+                <button
+                  type="button"
+                  onClick={() => setStep('crop')}
+                  className="flex flex-1 items-center justify-center gap-2 rounded-xl border border-slate-300 py-3 text-sm font-semibold text-slate-700 hover:bg-slate-100"
+                >
+                  <ArrowLeft className="h-4 w-4" /> Edit Crop
+                </button>
+                <button
+                  type="button"
+                  disabled={isFiltering || isProcessing}
+                  onClick={confirmAndKeepPage}
                   className="flex flex-1 items-center justify-center gap-2 rounded-xl bg-emerald-600 py-3 text-sm font-semibold text-white hover:bg-emerald-700 disabled:bg-slate-300"
                 >
                   {isProcessing ? (
@@ -466,8 +632,8 @@ export default function ScanDocumentPage() {
             </div>
           )}
 
-          {/* STEP 3: SCANNED PAGES TRAY & EXPORT */}
-          {pages.length > 0 && !capturedUrl && (
+          {/* STEP 4: SCANNED PAGES TRAY & EXPORT */}
+          {pages.length > 0 && step === 'idle' && (
             <div className="mt-8 border-t border-slate-200 pt-6">
               <div className="flex items-center justify-between">
                 <h2 className="text-sm font-bold text-slate-900">
@@ -513,9 +679,7 @@ export default function ScanDocumentPage() {
 
               {/* Export Format */}
               <div className="mt-6">
-                <label className="block text-sm font-medium text-slate-700">
-                  Export As
-                </label>
+                <label className="block text-sm font-medium text-slate-700">Export As</label>
                 <div className="mt-2 grid grid-cols-2 gap-2">
                   {[
                     { id: 'pdf' as const, label: 'Multi-Page PDF (A4)' },
