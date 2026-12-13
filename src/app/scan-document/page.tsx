@@ -7,6 +7,8 @@ import {
   ArrowRight,
   Camera,
   Check,
+  ChevronLeft,
+  ChevronRight,
   Download,
   ImagePlus,
   Loader2,
@@ -57,10 +59,12 @@ export default function ScanDocumentPage() {
   const [step, setStep] = useState<EditorStep>('idle');
   const [capturedUrl, setCapturedUrl] = useState<string | null>(null);
   const [quad, setQuad] = useState<Quad | null>(null);
+  const [activeCropMode, setActiveCropMode] = useState<CropMode | 'full'>('auto');
   const [draggingCorner, setDraggingCorner] = useState<CornerKey | null>(null);
 
   // Live filter preview state
   const [filter, setFilter] = useState<ScanFilter>('magic');
+  const [darkness, setDarkness] = useState<number>(0);
   const [filteredPreviewUrl, setFilteredPreviewUrl] = useState<string | null>(null);
   const [isFiltering, setIsFiltering] = useState(false);
 
@@ -122,6 +126,7 @@ export default function ScanDocumentPage() {
     rawCanvasRef.current = canvas;
     warpedCanvasRef.current = null;
     filteredCanvasRef.current = null;
+    setActiveCropMode('auto');
     setQuad(detectDocumentCorners(canvas, 'auto'));
     setCapturedUrl(canvas.toDataURL('image/jpeg', 0.88));
     setStep('crop');
@@ -156,6 +161,7 @@ export default function ScanDocumentPage() {
 
   function applyDetectionMode(mode: CropMode | 'full') {
     if (!rawCanvasRef.current) return;
+    setActiveCropMode(mode);
     if (mode === 'full') {
       setQuad({
         tl: { x: 0.01, y: 0.01 },
@@ -170,8 +176,7 @@ export default function ScanDocumentPage() {
 
   function handleRotateRaw() {
     if (!rawCanvasRef.current) return;
-    const rotated = rotateCanvas90(rawCanvasRef.current);
-    loadCanvasForCropping(rotated);
+    loadCanvasForCropping(rotateCanvas90(rawCanvasRef.current));
   }
 
   function handlePointerMove(e: PointerEvent<HTMLDivElement>) {
@@ -182,24 +187,27 @@ export default function ScanDocumentPage() {
     setQuad((prev) => (prev ? { ...prev, [draggingCorner]: { x: nx, y: ny } } : prev));
   }
 
-  // Run warp once and open Live Filter Preview step
   function proceedToFilterStep() {
     if (!rawCanvasRef.current || !quad) return;
     setIsFiltering(true);
 
-    // Yield one frame so the spinner renders smoothly on mobile
     requestAnimationFrame(() => {
       const warped = warpDocument(rawCanvasRef.current!, quad);
       warpedCanvasRef.current = warped;
-      renderFilteredPreview(warped, filter);
+      setDarkness(0);
+      renderFilteredPreview(warped, filter, 0);
       setStep('filter');
     });
   }
 
-  function renderFilteredPreview(warped: HTMLCanvasElement, chosenFilter: ScanFilter) {
+  function renderFilteredPreview(
+    warped: HTMLCanvasElement,
+    chosenFilter: ScanFilter,
+    chosenDarkness: number
+  ) {
     setIsFiltering(true);
     requestAnimationFrame(() => {
-      const filtered = applyScanFilter(warped, chosenFilter);
+      const filtered = applyScanFilter(warped, chosenFilter, chosenDarkness);
       filteredCanvasRef.current = filtered;
       filtered.toBlob(
         (blob) => {
@@ -220,7 +228,14 @@ export default function ScanDocumentPage() {
   function handleSelectFilter(nextFilter: ScanFilter) {
     setFilter(nextFilter);
     if (warpedCanvasRef.current) {
-      renderFilteredPreview(warpedCanvasRef.current, nextFilter);
+      renderFilteredPreview(warpedCanvasRef.current, nextFilter, darkness);
+    }
+  }
+
+  function handleDarknessChange(nextDarkness: number) {
+    setDarkness(nextDarkness);
+    if (warpedCanvasRef.current && filter !== 'original') {
+      renderFilteredPreview(warpedCanvasRef.current, filter, nextDarkness);
     }
   }
 
@@ -228,7 +243,7 @@ export default function ScanDocumentPage() {
     if (!warpedCanvasRef.current) return;
     const rotated = rotateCanvas90(warpedCanvasRef.current);
     warpedCanvasRef.current = rotated;
-    renderFilteredPreview(rotated, filter);
+    renderFilteredPreview(rotated, filter, darkness);
   }
 
   async function confirmAndKeepPage() {
@@ -275,6 +290,18 @@ export default function ScanDocumentPage() {
 
   function removePage(id: string) {
     setPages((prev) => prev.filter((p) => p.id !== id));
+    setResult(null);
+  }
+
+  function movePage(index: number, direction: -1 | 1) {
+    const target = index + direction;
+    if (target < 0 || target >= pages.length) return;
+    setPages((prev) => {
+      const copy = [...prev];
+      const [moved] = copy.splice(index, 1);
+      copy.splice(target, 0, moved);
+      return copy;
+    });
     setResult(null);
   }
 
@@ -365,7 +392,7 @@ export default function ScanDocumentPage() {
         <div className="mt-6 rounded-2xl border border-slate-200 bg-white p-6 shadow-sm sm:p-8">
           <h1 className="text-2xl font-bold text-slate-900">Camera Document Scanner</h1>
           <p className="mt-1 text-sm text-slate-600">
-            Capture multiple pages, auto-detect page or text corners, remove shadows with 6 filters, and save to PDF or JPG.
+            Scan multi-page notes or A4 papers with auto text/page crop, ink-preserving filters, and PDF or JPG export.
           </p>
 
           {/* STEP 1: CAPTURE CONTROLS */}
@@ -433,7 +460,7 @@ export default function ScanDocumentPage() {
             </div>
           )}
 
-          {/* STEP 2: 4-CORNER AUTO-CROP & ROTATE */}
+          {/* STEP 2: 4-CORNER AUTO-CROP */}
           {step === 'crop' && capturedUrl && quad && (
             <div className="mt-6 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -442,27 +469,27 @@ export default function ScanDocumentPage() {
                 </p>
 
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => applyDetectionMode('page')}
-                    className="rounded-md bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-blue-100 hover:text-blue-700"
-                  >
-                    Page Edges
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => applyDetectionMode('text')}
-                    className="rounded-md bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-blue-100 hover:text-blue-700"
-                  >
-                    Text Area
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => applyDetectionMode('full')}
-                    className="rounded-md bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-blue-100 hover:text-blue-700"
-                  >
-                    Full
-                  </button>
+                  {(
+                    [
+                      { id: 'page', label: 'A4 Page' },
+                      { id: 'text', label: 'Text Area' },
+                      { id: 'full', label: 'Full' },
+                    ] as const
+                  ).map((btn) => (
+                    <button
+                      key={btn.id}
+                      type="button"
+                      onClick={() => applyDetectionMode(btn.id)}
+                      className={`rounded-md px-2.5 py-1 text-xs font-medium transition ${
+                        activeCropMode === btn.id
+                          ? 'bg-blue-600 text-white'
+                          : 'bg-slate-100 text-slate-700 hover:bg-blue-100 hover:text-blue-700'
+                      }`}
+                    >
+                      {btn.label}
+                    </button>
+                  ))}
+
                   <button
                     type="button"
                     onClick={handleRotateRaw}
@@ -488,19 +515,26 @@ export default function ScanDocumentPage() {
                   className="block h-auto w-full"
                 />
 
+                {/* Dimmed overlay outside the crop quad + crisp blue border */}
                 <svg
                   viewBox="0 0 100 100"
                   preserveAspectRatio="none"
                   className="pointer-events-none absolute inset-0 h-full w-full"
                 >
+                  <path
+                    fillRule="evenodd"
+                    fill="rgba(15, 23, 42, 0.48)"
+                    d={`M0 0 H100 V100 H0 Z M${quad.tl.x * 100} ${quad.tl.y * 100} L${quad.tr.x * 100} ${quad.tr.y * 100} L${quad.br.x * 100} ${quad.br.y * 100} L${quad.bl.x * 100} ${quad.bl.y * 100} Z`}
+                  />
                   <polygon
                     points={`${quad.tl.x * 100},${quad.tl.y * 100} ${quad.tr.x * 100},${quad.tr.y * 100} ${quad.br.x * 100},${quad.br.y * 100} ${quad.bl.x * 100},${quad.bl.y * 100}`}
-                    fill="rgba(37, 99, 235, 0.16)"
-                    stroke="#2563eb"
+                    fill="none"
+                    stroke="#3b82f6"
                     strokeWidth="0.9"
                   />
                 </svg>
 
+                {/* Open-ring corner handles so you can see the exact corner underneath */}
                 {(['tl', 'tr', 'br', 'bl'] as CornerKey[]).map((key) => (
                   <button
                     key={key}
@@ -514,8 +548,10 @@ export default function ScanDocumentPage() {
                       left: `${quad[key].x * 100}%`,
                       top: `${quad[key].y * 100}%`,
                     }}
-                    className="absolute h-8 w-8 -translate-x-1/2 -translate-y-1/2 cursor-grab rounded-full border-2 border-white bg-blue-600/90 shadow-md active:scale-125 active:cursor-grabbing"
-                  />
+                    className="absolute flex h-9 w-9 -translate-x-1/2 -translate-y-1/2 cursor-grab items-center justify-center rounded-full border-2 border-blue-500 bg-white/30 shadow-md backdrop-blur-[1px] active:scale-125 active:cursor-grabbing"
+                  >
+                    <span className="h-2 w-2 rounded-full bg-blue-600 ring-1 ring-white" />
+                  </button>
                 ))}
               </div>
 
@@ -545,12 +581,12 @@ export default function ScanDocumentPage() {
             </div>
           )}
 
-          {/* STEP 3: LIVE FILTER PREVIEW */}
+          {/* STEP 3: LIVE FILTER PREVIEW + INK DARKNESS SLIDER */}
           {step === 'filter' && (
             <div className="mt-6 space-y-4">
               <div className="flex items-center justify-between">
                 <p className="flex items-center gap-1.5 text-sm font-semibold text-slate-800">
-                  <Sparkles className="h-4 w-4 text-blue-600" /> 2. Choose Scan Filter
+                  <Sparkles className="h-4 w-4 text-blue-600" /> 2. Choose Filter &amp; Ink Darkness
                 </p>
                 <button
                   type="button"
@@ -607,6 +643,36 @@ export default function ScanDocumentPage() {
                 })}
               </div>
 
+              {/* Ink Darkness Slider (shown for all filters except Original) */}
+              {filter !== 'original' && (
+                <div className="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3">
+                  <div className="flex items-center justify-between text-xs font-medium text-slate-700">
+                    <span>Ink Darkness</span>
+                    <span className="font-semibold text-blue-600">
+                      {darkness === 0
+                        ? 'Balanced'
+                        : darkness > 0
+                          ? `Darker (+${darkness})`
+                          : `Lighter (${darkness})`}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={-2}
+                    max={2}
+                    step={0.5}
+                    value={darkness}
+                    onChange={(e) => handleDarknessChange(Number(e.target.value))}
+                    className="mt-2 w-full accent-blue-600"
+                  />
+                  <div className="mt-0.5 flex justify-between text-[10px] text-slate-400">
+                    <span>Lighter</span>
+                    <span>Balanced</span>
+                    <span>Darker Ink</span>
+                  </div>
+                </div>
+              )}
+
               <div className="flex gap-3">
                 <button
                   type="button"
@@ -655,15 +721,15 @@ export default function ScanDocumentPage() {
                 {pages.map((page, index) => (
                   <div
                     key={page.id}
-                    className="group relative overflow-hidden rounded-lg border border-slate-200 bg-slate-100"
+                    className="relative overflow-hidden rounded-lg border border-slate-200 bg-slate-100"
                   >
                     <img
                       src={page.previewUrl}
                       alt={`Scanned page ${index + 1}`}
                       className="h-28 w-full object-cover"
                     />
-                    <span className="absolute bottom-1 left-1 rounded bg-black/70 px-1.5 py-0.5 text-[10px] font-semibold text-white">
-                      Page {index + 1}
+                    <span className="absolute top-1 left-1 rounded bg-black/70 px-1.5 py-0.5 text-[10px] font-semibold text-white">
+                      {index + 1}
                     </span>
                     <button
                       type="button"
@@ -673,6 +739,30 @@ export default function ScanDocumentPage() {
                     >
                       <Trash2 className="h-3 w-3" />
                     </button>
+
+                    {pages.length > 1 && (
+                      <div className="flex items-center justify-between bg-white/95 px-1 py-0.5">
+                        <button
+                          type="button"
+                          disabled={index === 0}
+                          onClick={() => movePage(index, -1)}
+                          aria-label="Move page left"
+                          className="rounded p-0.5 text-slate-600 hover:bg-slate-200 disabled:opacity-30"
+                        >
+                          <ChevronLeft className="h-3.5 w-3.5" />
+                        </button>
+                        <span className="text-[10px] font-medium text-slate-500">Order</span>
+                        <button
+                          type="button"
+                          disabled={index === pages.length - 1}
+                          onClick={() => movePage(index, 1)}
+                          aria-label="Move page right"
+                          className="rounded p-0.5 text-slate-600 hover:bg-slate-200 disabled:opacity-30"
+                        >
+                          <ChevronRight className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>

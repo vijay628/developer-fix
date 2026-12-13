@@ -13,25 +13,22 @@ export interface Quad {
 export type CropMode = 'auto' | 'page' | 'text';
 
 export type ScanFilter =
+  | 'original'
+  | 'enhance'
   | 'magic'
-  | 'bw'
+  | 'notes'
   | 'grayscale'
-  | 'lighten'
-  | 'ink'
-  | 'original';
+  | 'bw';
 
 export const SCAN_FILTERS: { id: ScanFilter; label: string; hint: string }[] = [
-  { id: 'magic', label: 'Magic Color', hint: 'White paper, vivid ink' },
-  { id: 'bw', label: 'Crisp B&W', hint: 'Shadow-free laser look' },
-  { id: 'grayscale', label: 'Clean Gray', hint: 'Smooth monochrome' },
-  { id: 'lighten', label: 'Lighten', hint: 'Brightens dim photos' },
-  { id: 'ink', label: 'Ink Boost', hint: 'Deepens faint text' },
+  { id: 'magic', label: 'Magic Doc', hint: 'White paper, dark ink' },
+  { id: 'notes', label: 'Dark Notes', hint: 'Best for handwriting' },
+  { id: 'enhance', label: 'Auto Color', hint: 'Natural, safe boost' },
+  { id: 'grayscale', label: 'Clean Gray', hint: 'Photocopy look' },
+  { id: 'bw', label: 'Crisp B&W', hint: 'High-contrast text' },
   { id: 'original', label: 'Original', hint: 'No filter' },
 ];
 
-/**
- * Rotates a canvas 90 degrees clockwise.
- */
 export function rotateCanvas90(source: HTMLCanvasElement): HTMLCanvasElement {
   const out = document.createElement('canvas');
   out.width = source.height;
@@ -44,14 +41,48 @@ export function rotateCanvas90(source: HTMLCanvasElement): HTMLCanvasElement {
 }
 
 /**
- * Detects either the full tilted document sheet ('page') or tight text block ('text').
- * 'auto' tries sheet detection first and falls back to text-area detection.
+ * Detects either an A4/paper sheet on a surface ('page') or the tight printed/written
+ * text region ('text'). 'auto' finds a clear paper sheet first; if the paper fills
+ * the camera frame, it automatically crops cleanly around the text block.
  */
 export function detectDocumentCorners(
   sourceCanvas: HTMLCanvasElement,
   mode: CropMode = 'auto'
 ): Quad {
-  const maxDim = 240;
+  const pageQuad = detectPaperSheet(sourceCanvas);
+
+  if (mode === 'page') {
+    return pageQuad ?? fullMarginQuad(0.03);
+  }
+
+  if (mode === 'text') {
+    const textQuad = detectTextBlock(sourceCanvas, pageQuad);
+    return textQuad ?? pageQuad ?? fullMarginQuad(0.04);
+  }
+
+  // 'auto': use clear sheet edges when visible on a desk, otherwise crop to text
+  if (pageQuad) {
+    return pageQuad;
+  }
+
+  const textQuad = detectTextBlock(sourceCanvas, null);
+  return textQuad ?? fullMarginQuad(0.03);
+}
+
+function fullMarginQuad(margin: number): Quad {
+  return {
+    tl: { x: margin, y: margin },
+    tr: { x: 1 - margin, y: margin },
+    br: { x: 1 - margin, y: 1 - margin },
+    bl: { x: margin, y: 1 - margin },
+  };
+}
+
+/**
+ * Detects an A4 / paper sheet resting on a darker or differently colored background.
+ */
+function detectPaperSheet(sourceCanvas: HTMLCanvasElement): Quad | null {
+  const maxDim = 260;
   const scale = Math.min(1, maxDim / Math.max(sourceCanvas.width, sourceCanvas.height));
   const w = Math.max(48, Math.round(sourceCanvas.width * scale));
   const h = Math.max(48, Math.round(sourceCanvas.height * scale));
@@ -69,255 +100,160 @@ export function detectDocumentCorners(
     lum[i] = Math.round(0.299 * rgba[idx] + 0.587 * rgba[idx + 1] + 0.114 * rgba[idx + 2]);
   }
 
-  if (mode === 'auto' || mode === 'page') {
-    const pageQuad = detectPaperSheetQuad(rgba, lum, w, h);
-    if (pageQuad) return pageQuad;
-    if (mode === 'page') return defaultInsetQuad();
+  // Compare border vs center brightness: if the whole frame is already bright paper, skip sheet mode
+  const borderRGB = estimateBorderMedianRGB(rgba, w, h);
+  const borderLum = 0.299 * borderRGB[0] + 0.587 * borderRGB[1] + 0.114 * borderRGB[2];
+
+  // Close text strokes inside the paper using dilation then erosion
+  const r = Math.max(3, Math.round(Math.min(w, h) * 0.025));
+  const closedLum = erodeGray(dilateGray(lum, w, h, r), w, h, r);
+
+  // Measure center median brightness
+  const centerSamples: number[] = [];
+  for (let y = Math.floor(h * 0.3); y < Math.floor(h * 0.7); y += 2) {
+    for (let x = Math.floor(w * 0.3); x < Math.floor(w * 0.7); x += 2) {
+      centerSamples.push(closedLum[y * w + x]);
+    }
+  }
+  centerSamples.sort((a, b) => a - b);
+  const centerLum = centerSamples[Math.floor(centerSamples.length / 2)] ?? 128;
+
+  const masks: Uint8Array[] = [];
+
+  // Mask 1: Paper is noticeably brighter than the desk/background
+  if (centerLum - borderLum > 22) {
+    const thresh = Math.round(borderLum + (centerLum - borderLum) * 0.45);
+    const m = new Uint8Array(w * h);
+    for (let i = 0; i < w * h; i++) m[i] = closedLum[i] >= thresh ? 1 : 0;
+    masks.push(m);
   }
 
-  const textQuad = detectTextRegionQuad(lum, w, h);
-  if (textQuad) return textQuad;
-
-  return defaultInsetQuad();
-}
-
-function defaultInsetQuad(): Quad {
-  return {
-    tl: { x: 0.06, y: 0.06 },
-    tr: { x: 0.94, y: 0.06 },
-    br: { x: 0.94, y: 0.94 },
-    bl: { x: 0.06, y: 0.94 },
-  };
-}
-
-/**
- * Finds the tilted 4-corner quadrilateral of a paper sheet using morphological closing
- * (erases text inside the paper) + Otsu & border-color masks + convex hull reduction.
- */
-function detectPaperSheetQuad(
-  rgba: Uint8ClampedArray,
-  lum: Uint8Array,
-  w: number,
-  h: number
-): Quad | null {
-  // Morphological close (dilate then erode x2) wipes dark text on light paper
-  let closed = dilate(lum, w, h, 2);
-  closed = dilate(closed, w, h, 2);
-  closed = erode(closed, w, h, 2);
-  closed = erode(closed, w, h, 2);
-
-  // Candidate Mask 1: Otsu threshold on bright paper vs darker background
-  const otsuT = computeOtsuThreshold(closed);
-  const brightMask = new Uint8Array(w * h);
-  for (let i = 0; i < w * h; i++) {
-    brightMask[i] = closed[i] >= otsuT ? 1 : 0;
-  }
-
-  // Candidate Mask 2: Color distance from the outer border median (works on colored desks)
-  const bgColor = estimateBorderMedianRGB(rgba, w, h);
+  // Mask 2: Paper color differs clearly from the outer border (e.g., white paper on colored cloth/wood)
   const distMap = new Uint8Array(w * h);
   for (let i = 0; i < w * h; i++) {
     const idx = i * 4;
-    const dr = rgba[idx] - bgColor[0];
-    const dg = rgba[idx + 1] - bgColor[1];
-    const db = rgba[idx + 2] - bgColor[2];
-    const dist = Math.sqrt(dr * dr + dg * dg + db * db);
-    distMap[i] = Math.min(255, Math.round(dist * 0.7));
+    const dr = rgba[idx] - borderRGB[0];
+    const dg = rgba[idx + 1] - borderRGB[1];
+    const db = rgba[idx + 2] - borderRGB[2];
+    distMap[i] = Math.min(255, Math.round(Math.sqrt(dr * dr + dg * dg + db * db) * 0.75));
   }
-  const closedDist = erode(dilate(distMap, w, h, 2), w, h, 2);
-  const distT = Math.max(20, computeOtsuThreshold(closedDist));
+  const closedDist = erodeGray(dilateGray(distMap, w, h, r), w, h, r);
+  const distThresh = Math.max(24, computeOtsuThreshold(closedDist));
   const colorMask = new Uint8Array(w * h);
-  for (let i = 0; i < w * h; i++) {
-    colorMask[i] = closedDist[i] >= distT ? 1 : 0;
-  }
-
-  const cand1 = extractBestQuadFromMask(brightMask, w, h);
-  const cand2 = extractBestQuadFromMask(colorMask, w, h);
-
-  if (cand1 && cand2) {
-    return cand1.score >= cand2.score ? cand1.quad : cand2.quad;
-  }
-  return cand1?.quad ?? cand2?.quad ?? null;
-}
-
-function extractBestQuadFromMask(
-  mask: Uint8Array,
-  w: number,
-  h: number
-): { quad: Quad; score: number } | null {
-  const visited = new Uint8Array(w * h);
-  const totalPixels = w * h;
-  const cxTarget = w / 2;
-  const cyTarget = h / 2;
-  const queue = new Int32Array(w * h);
+  for (let i = 0; i < w * h; i++) colorMask[i] = closedDist[i] >= distThresh ? 1 : 0;
+  masks.push(colorMask);
 
   let best: { quad: Quad; score: number } | null = null;
-
-  for (let start = 0; start < totalPixels; start++) {
-    if (mask[start] === 0 || visited[start]) continue;
-
-    let head = 0;
-    let tail = 0;
-    queue[tail++] = start;
-    visited[start] = 1;
-
-    let count = 0;
-    let sumX = 0;
-    let sumY = 0;
-    let touchesCenter = false;
-    let borderTouchCount = 0;
-    const boundary: Point[] = [];
-
-    while (head < tail) {
-      const idx = queue[head++];
-      const x = idx % w;
-      const y = (idx - x) / w;
-      count++;
-      sumX += x;
-      sumY += y;
-
-      if (Math.abs(x - cxTarget) <= 3 && Math.abs(y - cyTarget) <= 3) {
-        touchesCenter = true;
-      }
-      if (x === 0 || y === 0 || x === w - 1 || y === h - 1) {
-        borderTouchCount++;
-      }
-
-      let isEdge = false;
-      const neighbors = [
-        x > 0 ? idx - 1 : -1,
-        x < w - 1 ? idx + 1 : -1,
-        y > 0 ? idx - w : -1,
-        y < h - 1 ? idx + w : -1,
-      ];
-
-      for (const n of neighbors) {
-        if (n === -1 || mask[n] === 0) {
-          isEdge = true;
-        } else if (!visited[n]) {
-          visited[n] = 1;
-          queue[tail++] = n;
-        }
-      }
-
-      if (isEdge) {
-        boundary.push({ x, y });
-      }
-    }
-
-    const areaRatio = count / totalPixels;
-    if (areaRatio < 0.12 || areaRatio > 0.93) continue;
-
-    // Skip background-hugging blobs that cover most of the image perimeter
-    const perimeterRatio = borderTouchCount / (2 * (w + h));
-    if (perimeterRatio > 0.55) continue;
-
-    const hull = convexHull(boundary);
-    if (hull.length < 4) continue;
-
-    const hullArea = polygonArea(hull);
-    if (hullArea <= 0) continue;
-
-    const solidity = count / hullArea;
-    if (solidity < 0.72) continue;
-
-    const quadPts = reduceHullToQuad(hull);
-    const quadAreaRatio = polygonArea(quadPts) / totalPixels;
-    if (quadAreaRatio < 0.12) continue;
-
-    const meanX = sumX / count;
-    const meanY = sumY / count;
-    const distFromCenter =
-      Math.hypot(meanX - cxTarget, meanY - cyTarget) / Math.hypot(cxTarget, cyTarget);
-
-    const score =
-      solidity * 2.2 +
-      (touchesCenter ? 1.2 : 0) +
-      (1 - distFromCenter) * 1.0 +
-      Math.min(0.8, areaRatio);
-
-    if (!best || score > best.score) {
-      const normalized = quadPts.map((p) => ({
-        x: Math.min(0.99, Math.max(0.01, p.x / w)),
-        y: Math.min(0.99, Math.max(0.01, p.y / h)),
-      }));
-      best = { quad: orderQuadCorners(normalized), score };
+  for (const mask of masks) {
+    const cand = extractBestQuadFromMask(mask, w, h);
+    if (cand && (!best || cand.score > best.score)) {
+      best = cand;
     }
   }
 
-  return best;
+  return best?.quad ?? null;
 }
 
 /**
- * Grid-based text-density detector for zoomed-in pages or "Text Area" mode.
- * Ignores isolated background noise by requiring clustered high-contrast strokes.
+ * Finds printed or handwritten text using illumination normalization so shadows,
+ * yellow lights, and faint ruled notebook lines do not throw off the crop.
  */
-function detectTextRegionQuad(lum: Uint8Array, w: number, h: number): Quad | null {
-  const grad = new Float32Array(w * h);
-  let sum = 0;
-  let sqSum = 0;
-  let cnt = 0;
+function detectTextBlock(
+  sourceCanvas: HTMLCanvasElement,
+  constrainQuad: Quad | null
+): Quad | null {
+  const maxDim = 480;
+  const scale = Math.min(1, maxDim / Math.max(sourceCanvas.width, sourceCanvas.height));
+  const w = Math.max(80, Math.round(sourceCanvas.width * scale));
+  const h = Math.max(80, Math.round(sourceCanvas.height * scale));
 
-  for (let y = 1; y < h - 1; y++) {
-    const row = y * w;
-    for (let x = 1; x < w - 1; x++) {
-      const gx =
-        -lum[row - w + x - 1] +
-        lum[row - w + x + 1] -
-        2 * lum[row + x - 1] +
-        2 * lum[row + x + 1] -
-        lum[row + w + x - 1] +
-        lum[row + w + x + 1];
-      const gy =
-        -lum[row - w + x - 1] -
-        2 * lum[row - w + x] -
-        lum[row - w + x + 1] +
-        lum[row + w + x - 1] +
-        2 * lum[row + w + x] +
-        lum[row + w + x + 1];
-      const mag = Math.abs(gx) + Math.abs(gy);
-      grad[row + x] = mag;
-      sum += mag;
-      sqSum += mag * mag;
-      cnt++;
+  const work = document.createElement('canvas');
+  work.width = w;
+  work.height = h;
+  const ctx = work.getContext('2d')!;
+  ctx.drawImage(sourceCanvas, 0, 0, w, h);
+
+  const src = ctx.getImageData(0, 0, w, h).data;
+  const { data: bg } = buildIlluminationMap(work);
+
+  const dropMap = new Uint8Array(w * h);
+  const dropHist = new Int32Array(256);
+
+  // Ignore the outermost 3% camera border to avoid table edge artifacts
+  const padX = Math.max(4, Math.floor(w * 0.03));
+  const padY = Math.max(4, Math.floor(h * 0.03));
+  let validPixels = 0;
+
+  for (let y = padY; y < h - padY; y++) {
+    const ny = y / h;
+    for (let x = padX; x < w - padX; x++) {
+      const nx = x / w;
+      if (constrainQuad && !isPointInQuad(nx, ny, constrainQuad)) continue;
+
+      const idx = (y * w + x) * 4;
+      const lum = 0.299 * src[idx] + 0.587 * src[idx + 1] + 0.114 * src[idx + 2];
+      const bgLum = 0.299 * bg[idx] + 0.587 * bg[idx + 1] + 0.114 * bg[idx + 2];
+
+      const drop = Math.max(0, Math.min(255, Math.round(bgLum - lum)));
+      dropMap[y * w + x] = drop;
+      dropHist[drop]++;
+      validPixels++;
     }
   }
 
-  const mean = sum / Math.max(1, cnt);
-  const std = Math.sqrt(Math.max(0, sqSum / Math.max(1, cnt) - mean * mean));
-  const edgeThresh = Math.max(75, mean + 1.15 * std);
+  if (validPixels < 100) return null;
 
-  const cellSize = 6;
-  const gw = Math.ceil(w / cellSize);
-  const gh = Math.ceil(h / cellSize);
+  // Estimate strong ink contrast (99th percentile of ink darkness below paper background)
+  const targetRank = Math.floor(validPixels * 0.99);
+  let acc = 0;
+  let inkPeak = 40;
+  for (let i = 0; i < 256; i++) {
+    acc += dropHist[i];
+    if (acc >= targetRank) {
+      inkPeak = i;
+      break;
+    }
+  }
+
+  if (inkPeak < 18) return null; // Blank page with no readable text
+
+  // Adaptive threshold: catches handwriting & print while skipping faint ruled lines
+  const dropThresh = Math.max(18, Math.min(52, Math.round(inkPeak * 0.34)));
+
+  const cell = 8;
+  const gw = Math.ceil(w / cell);
+  const gh = Math.ceil(h / cell);
   const grid = new Uint8Array(gw * gh);
 
   for (let gy = 0; gy < gh; gy++) {
     for (let gx = 0; gx < gw; gx++) {
-      let strong = 0;
-      const yEnd = Math.min(h - 1, (gy + 1) * cellSize);
-      const xEnd = Math.min(w - 1, (gx + 1) * cellSize);
-      for (let y = Math.max(1, gy * cellSize); y < yEnd; y++) {
-        for (let x = Math.max(1, gx * cellSize); x < xEnd; x++) {
-          if (grad[y * w + x] >= edgeThresh) strong++;
+      let inkCount = 0;
+      const yEnd = Math.min(h - padY, (gy + 1) * cell);
+      const xEnd = Math.min(w - padX, (gx + 1) * cell);
+      for (let y = Math.max(padY, gy * cell); y < yEnd; y++) {
+        for (let x = Math.max(padX, gx * cell); x < xEnd; x++) {
+          if (dropMap[y * w + x] >= dropThresh) inkCount++;
         }
       }
-      if (strong >= 4) {
-        grid[gy * gw + gx] = 1;
-      }
+      // Require 2+ ink pixels in an 8x8 cell (sensitive to pen strokes, ignores single-pixel noise)
+      if (inkCount >= 2) grid[gy * gw + gx] = 1;
     }
   }
 
-  // Remove isolated single-cell noise specks
+  // Keep cells that belong to a text line/paragraph (at least 2 neighbors within 5x5 cells)
   const clean = new Uint8Array(gw * gh);
-  for (let gy = 1; gy < gh - 1; gy++) {
-    for (let gx = 1; gx < gw - 1; gx++) {
+  for (let gy = 0; gy < gh; gy++) {
+    for (let gx = 0; gx < gw; gx++) {
       if (!grid[gy * gw + gx]) continue;
       let neighbors = 0;
-      for (let dy = -1; dy <= 1; dy++) {
-        for (let dx = -1; dx <= 1; dx++) {
+      for (let dy = -2; dy <= 2; dy++) {
+        const ny = gy + dy;
+        if (ny < 0 || ny >= gh) continue;
+        for (let dx = -2; dx <= 2; dx++) {
           if (dx === 0 && dy === 0) continue;
-          if (grid[(gy + dy) * gw + (gx + dx)]) neighbors++;
+          const nx = gx + dx;
+          if (nx < 0 || nx >= gw) continue;
+          if (grid[ny * gw + nx]) neighbors++;
         }
       }
       if (neighbors >= 2) clean[gy * gw + gx] = 1;
@@ -342,13 +278,15 @@ function detectTextRegionQuad(lum: Uint8Array, w: number, h: number): Quad | nul
 
   if (maxX <= minX || maxY <= minY) return null;
 
-  const pad = 0.03;
-  const x1 = Math.max(0.01, (minX * cellSize) / w - pad);
-  const x2 = Math.min(0.99, ((maxX + 1) * cellSize) / w + pad);
-  const y1 = Math.max(0.01, (minY * cellSize) / h - pad);
-  const y2 = Math.min(0.99, ((maxY + 1) * cellSize) / h + pad);
+  // Add comfortable 3.5% margin around text so edge letters are never clipped
+  const marginX = 0.035;
+  const marginY = 0.035;
+  const x1 = Math.max(0.01, (minX * cell) / w - marginX);
+  const x2 = Math.min(0.99, ((maxX + 1) * cell) / w + marginX);
+  const y1 = Math.max(0.01, (minY * cell) / h - marginY);
+  const y2 = Math.min(0.99, ((maxY + 1) * cell) / h + marginY);
 
-  if (x2 - x1 < 0.15 || y2 - y1 < 0.15) return null;
+  if (x2 - x1 < 0.14 || y2 - y1 < 0.14) return null;
 
   return {
     tl: { x: x1, y: y1 },
@@ -359,7 +297,7 @@ function detectTextRegionQuad(lum: Uint8Array, w: number, h: number): Quad | nul
 }
 
 /**
- * Step 1 of export: Perspective-warps the selected 4 corners into a flat, straightened canvas.
+ * Perspective-warps the selected 4 corners into a flat, straightened canvas.
  */
 export function warpDocument(
   sourceCanvas: HTMLCanvasElement,
@@ -488,12 +426,13 @@ export function warpDocument(
 }
 
 /**
- * Step 2 of export: Applies shadow-removing document filters using a fast
- * 2D Integral Image so uneven lighting across a page is flattened evenly.
+ * Applies readable, ink-preserving scan filters.
+ * `darkness` ranges from -2 (lighter/cleaner) to +2 (darker/bolder ink), default 0.
  */
 export function applyScanFilter(
   warpedCanvas: HTMLCanvasElement,
-  filter: ScanFilter
+  filter: ScanFilter,
+  darkness = 0
 ): HTMLCanvasElement {
   const w = warpedCanvas.width;
   const h = warpedCanvas.height;
@@ -509,127 +448,262 @@ export function applyScanFilter(
   }
 
   const srcCtx = warpedCanvas.getContext('2d')!;
-  const srcImg = srcCtx.getImageData(0, 0, w, h);
-  const src = srcImg.data;
+  const src = srcCtx.getImageData(0, 0, w, h).data;
   const outImg = outCtx.createImageData(w, h);
   const dst = outImg.data;
 
-  // Build luminance array + 2D integral image for O(1) local background lookup
-  const gray = new Float32Array(w * h);
-  const iw = w + 1;
-  const integral = new Float64Array(iw * (h + 1));
-
-  for (let y = 0; y < h; y++) {
-    let rowSum = 0;
-    const rowOff = y * w;
-    const intRow = (y + 1) * iw;
-    const prevRow = y * iw;
-
-    for (let x = 0; x < w; x++) {
-      const idx = (rowOff + x) * 4;
-      const g = 0.299 * src[idx] + 0.587 * src[idx + 1] + 0.114 * src[idx + 2];
-      gray[rowOff + x] = g;
-      rowSum += g;
-      integral[intRow + x + 1] = integral[prevRow + x + 1] + rowSum;
+  // Auto Color: safe global auto-levels + gentle gamma darkening (never washes out photos/IDs)
+  if (filter === 'enhance') {
+    const hist = new Int32Array(256);
+    const total = w * h;
+    for (let i = 0; i < total; i++) {
+      const idx = i * 4;
+      const g = Math.round(0.299 * src[idx] + 0.587 * src[idx + 1] + 0.114 * src[idx + 2]);
+      hist[g]++;
     }
-  }
 
-  const radius = Math.max(14, Math.min(42, Math.round(Math.min(w, h) / 28)));
+    const lowCut = Math.max(0, findPercentile(hist, total, 0.02) + darkness * 6);
+    const highCut = Math.min(255, Math.max(lowCut + 40, findPercentile(hist, total, 0.97)));
+    const gamma = Math.max(0.75, 1.18 + darkness * 0.16);
+    const lut = buildLevelsLUT(lowCut, highCut, gamma);
 
-  for (let y = 0; y < h; y++) {
-    const y1 = Math.max(0, y - radius);
-    const y2 = Math.min(h - 1, y + radius);
-    const y1Off = y1 * iw;
-    const y2Off = (y2 + 1) * iw;
-
-    for (let x = 0; x < w; x++) {
-      const x1 = Math.max(0, x - radius);
-      const x2 = Math.min(w - 1, x + radius);
-      const area = (x2 - x1 + 1) * (y2 - y1 + 1);
-      const sum =
-        integral[y2Off + (x2 + 1)] -
-        integral[y1Off + (x2 + 1)] -
-        integral[y2Off + x1] +
-        integral[y1Off + x1];
-      const localMean = sum / area;
-
-      const pIdx = y * w + x;
-      const idx = pIdx * 4;
-      const r = src[idx];
-      const g = src[idx + 1];
-      const b = src[idx + 2];
-      const lumVal = gray[pIdx];
-
-      let or = r;
-      let og = g;
-      let ob = b;
-
-      if (filter === 'magic') {
-        // Normalize uneven shadows to crisp white while preserving color ink & stamps
-        const bg = Math.max(localMean, 75);
-        const gain = Math.min(2.3, 248 / bg);
-        or = clampByte((r * gain - 135) * 1.32 + 150);
-        og = clampByte((g * gain - 135) * 1.32 + 150);
-        ob = clampByte((b * gain - 135) * 1.32 + 150);
-      } else if (filter === 'bw') {
-        // Adaptive anti-aliased B&W: wipes shadows completely, keeps crisp text
-        const diff = localMean - lumVal;
-        const thresh = localMean * 0.08 + 7;
-        const v = diff <= thresh ? 255 : clampByte(255 - (diff - thresh) * 11);
-        or = v;
-        og = v;
-        ob = v;
-      } else if (filter === 'grayscale') {
-        // Shadow-flattened smooth grayscale
-        const bg = Math.max(localMean, 65);
-        const norm = (lumVal / bg) * 240;
-        const v = clampByte((norm - 128) * 1.28 + 138);
-        or = v;
-        og = v;
-        ob = v;
-      } else if (filter === 'lighten') {
-        // Soft natural brightening for dim photos, certificates, and IDs
-        const bg = Math.max(localMean, 85);
-        const softGain = 1 + (Math.min(1.8, 235 / bg) - 1) * 0.55;
-        or = clampByte(Math.pow(Math.min(1, (r * softGain) / 255), 0.86) * 255);
-        og = clampByte(Math.pow(Math.min(1, (g * softGain) / 255), 0.86) * 255);
-        ob = clampByte(Math.pow(Math.min(1, (b * softGain) / 255), 0.86) * 255);
-      } else if (filter === 'ink') {
-        // Aggressive boost for faint pencil, faded receipts, and old notes
-        const diff = localMean - lumVal;
-        const thresh = localMean * 0.045 + 4;
-        const v = diff <= thresh ? 255 : clampByte(255 - (diff - thresh) * 16);
-        or = v;
-        og = v;
-        ob = v;
-      }
-
-      dst[idx] = or;
-      dst[idx + 1] = og;
-      dst[idx + 2] = ob;
+    for (let i = 0; i < total; i++) {
+      const idx = i * 4;
+      dst[idx] = lut[src[idx]];
+      dst[idx + 1] = lut[src[idx + 1]];
+      dst[idx + 2] = lut[src[idx + 2]];
       dst[idx + 3] = 255;
     }
+
+    outCtx.putImageData(outImg, 0, 0);
+    return outCanvas;
+  }
+
+  // Illumination-normalized filters: removes uneven shadows while keeping ink dark
+  const { data: bg, paperFloor } = buildIlluminationMap(warpedCanvas);
+
+  // Build fast lookup tables for Magic / Notes / Grayscale
+  const magicLut = buildLevelsLUT(
+    Math.max(10, 28 + darkness * 10),
+    Math.min(250, 238 - darkness * 4),
+    Math.max(1.0, 1.55 + darkness * 0.28)
+  );
+  const notesLut = buildLevelsLUT(
+    Math.max(20, 52 + darkness * 12),
+    Math.min(246, 230 - darkness * 4),
+    Math.max(1.2, 2.25 + darkness * 0.35)
+  );
+  const grayLut = buildLevelsLUT(
+    Math.max(12, 32 + darkness * 10),
+    Math.min(250, 238 - darkness * 4),
+    Math.max(1.0, 1.7 + darkness * 0.28)
+  );
+
+  // B&W cutoff (higher cutoff = catches fainter strokes so text never disappears)
+  const bwWhite = Math.min(244, Math.max(195, 222 + darkness * 8));
+  const bwBlack = Math.max(110, bwWhite - 68);
+  const bwSpan = Math.max(1, bwWhite - bwBlack);
+
+  const total = w * h;
+  for (let i = 0; i < total; i++) {
+    const idx = i * 4;
+    const r = src[idx];
+    const g = src[idx + 1];
+    const b = src[idx + 2];
+
+    // Floor background so solid dark photos/headers never get bleached white
+    const bgR = Math.max(bg[idx], paperFloor[0]);
+    const bgG = Math.max(bg[idx + 1], paperFloor[1]);
+    const bgB = Math.max(bg[idx + 2], paperFloor[2]);
+
+    const nr = Math.min(255, Math.round((r / bgR) * 255));
+    const ng = Math.min(255, Math.round((g / bgG) * 255));
+    const nb = Math.min(255, Math.round((b / bgB) * 255));
+
+    if (filter === 'magic') {
+      dst[idx] = magicLut[nr];
+      dst[idx + 1] = magicLut[ng];
+      dst[idx + 2] = magicLut[nb];
+    } else if (filter === 'notes') {
+      // Darken colored ink & pencil aggressively while snapping paper to white
+      dst[idx] = notesLut[nr];
+      dst[idx + 1] = notesLut[ng];
+      dst[idx + 2] = notesLut[nb];
+    } else if (filter === 'grayscale') {
+      const gray = Math.round(0.299 * nr + 0.587 * ng + 0.114 * nb);
+      const out = grayLut[gray];
+      dst[idx] = out;
+      dst[idx + 1] = out;
+      dst[idx + 2] = out;
+    } else if (filter === 'bw') {
+      // Use darkest channel slightly weighted so blue/red pen doesn't fade in B&W
+      const luma = 0.299 * nr + 0.587 * ng + 0.114 * nb;
+      const minCh = Math.min(nr, ng, nb);
+      const inkVal = luma * 0.65 + minCh * 0.35;
+
+      let out: number;
+      if (inkVal >= bwWhite) {
+        out = 255;
+      } else if (inkVal <= bwBlack) {
+        out = 0;
+      } else {
+        const t = (inkVal - bwBlack) / bwSpan;
+        out = Math.round(Math.pow(t, 1.35) * 255);
+      }
+      dst[idx] = out;
+      dst[idx + 1] = out;
+      dst[idx + 2] = out;
+    }
+
+    dst[idx + 3] = 255;
   }
 
   outCtx.putImageData(outImg, 0, 0);
   return outCanvas;
 }
 
-export function warpAndFilterDocument(
-  sourceCanvas: HTMLCanvasElement,
-  quad: Quad,
-  filter: ScanFilter
-): HTMLCanvasElement {
-  return applyScanFilter(warpDocument(sourceCanvas, quad), filter);
+/* --------------------- Illumination & Filter Helpers --------------------- */
+
+/**
+ * Estimates the smooth blank-paper lighting across the page (ignoring all ink/text)
+ * by dilating and blurring a tiny downscaled copy, then smoothly upscaling it.
+ */
+function buildIlluminationMap(canvas: HTMLCanvasElement): {
+  data: Uint8ClampedArray;
+  paperFloor: [number, number, number];
+} {
+  const w = canvas.width;
+  const h = canvas.height;
+
+  const smallMax = 96;
+  const scale = Math.min(1, smallMax / Math.max(w, h));
+  const sw = Math.max(24, Math.round(w * scale));
+  const sh = Math.max(24, Math.round(h * scale));
+
+  const small = document.createElement('canvas');
+  small.width = sw;
+  small.height = sh;
+  const sCtx = small.getContext('2d')!;
+  sCtx.drawImage(canvas, 0, 0, sw, sh);
+
+  const sImg = sCtx.getImageData(0, 0, sw, sh);
+  const d = sImg.data;
+  const n = sw * sh;
+
+  const rCh = new Uint8Array(n);
+  const gCh = new Uint8Array(n);
+  const bCh = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    const idx = i * 4;
+    rCh[i] = d[idx];
+    gCh[i] = d[idx + 1];
+    bCh[i] = d[idx + 2];
+  }
+
+  // Morphological max removes dark text strokes; blur smooths transitions
+  const dilateR = Math.max(3, Math.round(Math.min(sw, sh) * 0.055));
+  const rSmooth = boxBlurGray(boxBlurGray(dilateGray(rCh, sw, sh, dilateR), sw, sh, 2), sw, sh, 2);
+  const gSmooth = boxBlurGray(boxBlurGray(dilateGray(gCh, sw, sh, dilateR), sw, sh, 2), sw, sh, 2);
+  const bSmooth = boxBlurGray(boxBlurGray(dilateGray(bCh, sw, sh, dilateR), sw, sh, 2), sw, sh, 2);
+
+  // Estimate global paper brightness so solid dark areas aren't over-boosted
+  const rHist = new Int32Array(256);
+  const gHist = new Int32Array(256);
+  const bHist = new Int32Array(256);
+  for (let i = 0; i < n; i++) {
+    const idx = i * 4;
+    d[idx] = rSmooth[i];
+    d[idx + 1] = gSmooth[i];
+    d[idx + 2] = bSmooth[i];
+    d[idx + 3] = 255;
+    rHist[rSmooth[i]]++;
+    gHist[gSmooth[i]]++;
+    bHist[bSmooth[i]]++;
+  }
+  sCtx.putImageData(sImg, 0, 0);
+
+  const paperFloor: [number, number, number] = [
+    Math.max(45, Math.round(findPercentile(rHist, n, 0.85) * 0.55)),
+    Math.max(45, Math.round(findPercentile(gHist, n, 0.85) * 0.55)),
+    Math.max(45, Math.round(findPercentile(bHist, n, 0.85) * 0.55)),
+  ];
+
+  const full = document.createElement('canvas');
+  full.width = w;
+  full.height = h;
+  const fCtx = full.getContext('2d')!;
+  fCtx.imageSmoothingEnabled = true;
+  fCtx.drawImage(small, 0, 0, w, h);
+
+  return {
+    data: fCtx.getImageData(0, 0, w, h).data,
+    paperFloor,
+  };
 }
 
-/* --------------------- Geometry & Image Helpers --------------------- */
-
-function clampByte(v: number): number {
-  return v < 0 ? 0 : v > 255 ? 255 : Math.round(v);
+function buildLevelsLUT(blackPoint: number, whitePoint: number, gamma: number): Uint8Array {
+  const lut = new Uint8Array(256);
+  const span = Math.max(1, whitePoint - blackPoint);
+  for (let i = 0; i < 256; i++) {
+    if (i <= blackPoint) {
+      lut[i] = 0;
+    } else if (i >= whitePoint) {
+      lut[i] = 255;
+    } else {
+      const t = (i - blackPoint) / span;
+      lut[i] = Math.min(255, Math.max(0, Math.round(Math.pow(t, gamma) * 255)));
+    }
+  }
+  return lut;
 }
 
-function dilate(src: Uint8Array, w: number, h: number, r: number): Uint8Array {
+function findPercentile(hist: Int32Array, total: number, p: number): number {
+  const target = Math.floor(total * p);
+  let sum = 0;
+  for (let i = 0; i < 256; i++) {
+    sum += hist[i];
+    if (sum >= target) return i;
+  }
+  return 255;
+}
+
+function boxBlurGray(src: Uint8Array, w: number, h: number, r: number): Uint8Array {
+  const tmp = new Uint8Array(w * h);
+  const out = new Uint8Array(w * h);
+
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      let sum = 0;
+      let cnt = 0;
+      const x1 = Math.max(0, x - r);
+      const x2 = Math.min(w - 1, x + r);
+      for (let k = x1; k <= x2; k++) {
+        sum += src[row + k];
+        cnt++;
+      }
+      tmp[row + x] = Math.round(sum / cnt);
+    }
+  }
+
+  for (let y = 0; y < h; y++) {
+    const y1 = Math.max(0, y - r);
+    const y2 = Math.min(h - 1, y + r);
+    for (let x = 0; x < w; x++) {
+      let sum = 0;
+      let cnt = 0;
+      for (let k = y1; k <= y2; k++) {
+        sum += tmp[k * w + x];
+        cnt++;
+      }
+      out[y * w + x] = Math.round(sum / cnt);
+    }
+  }
+
+  return out;
+}
+
+function dilateGray(src: Uint8Array, w: number, h: number, r: number): Uint8Array {
   const tmp = new Uint8Array(w * h);
   const out = new Uint8Array(w * h);
 
@@ -660,7 +734,7 @@ function dilate(src: Uint8Array, w: number, h: number, r: number): Uint8Array {
   return out;
 }
 
-function erode(src: Uint8Array, w: number, h: number, r: number): Uint8Array {
+function erodeGray(src: Uint8Array, w: number, h: number, r: number): Uint8Array {
   const tmp = new Uint8Array(w * h);
   const out = new Uint8Array(w * h);
 
@@ -689,6 +763,151 @@ function erode(src: Uint8Array, w: number, h: number, r: number): Uint8Array {
     }
   }
   return out;
+}
+
+/* --------------------- Geometry Helpers --------------------- */
+
+function extractBestQuadFromMask(
+  mask: Uint8Array,
+  w: number,
+  h: number
+): { quad: Quad; score: number } | null {
+  const visited = new Uint8Array(w * h);
+  const totalPixels = w * h;
+  const cxTarget = w / 2;
+  const cyTarget = h / 2;
+  const queue = new Int32Array(w * h);
+
+  let best: { quad: Quad; score: number } | null = null;
+
+  for (let start = 0; start < totalPixels; start++) {
+    if (mask[start] === 0 || visited[start]) continue;
+
+    let head = 0;
+    let tail = 0;
+    queue[tail++] = start;
+    visited[start] = 1;
+
+    let count = 0;
+    let sumX = 0;
+    let sumY = 0;
+    let touchesCenter = false;
+    let borderTouches = 0;
+    const boundary: Point[] = [];
+
+    while (head < tail) {
+      const idx = queue[head++];
+      const x = idx % w;
+      const y = (idx - x) / w;
+      count++;
+      sumX += x;
+      sumY += y;
+
+      if (Math.abs(x - cxTarget) <= 4 && Math.abs(y - cyTarget) <= 4) {
+        touchesCenter = true;
+      }
+      if (x === 0 || y === 0 || x === w - 1 || y === h - 1) {
+        borderTouches++;
+      }
+
+      let isEdge = false;
+      const neighbors = [
+        x > 0 ? idx - 1 : -1,
+        x < w - 1 ? idx + 1 : -1,
+        y > 0 ? idx - w : -1,
+        y < h - 1 ? idx + w : -1,
+      ];
+
+      for (const n of neighbors) {
+        if (n === -1 || mask[n] === 0) {
+          isEdge = true;
+        } else if (!visited[n]) {
+          visited[n] = 1;
+          queue[tail++] = n;
+        }
+      }
+
+      if (isEdge) boundary.push({ x, y });
+    }
+
+    const areaRatio = count / totalPixels;
+    if (areaRatio < 0.16 || areaRatio > 0.94) continue;
+
+    // Ignore blobs touching most of the image frame (usually background, not a sheet)
+    if (borderTouches / (2 * (w + h)) > 0.45) continue;
+
+    const hull = convexHull(boundary);
+    if (hull.length < 4) continue;
+
+    const hullArea = polygonArea(hull);
+    if (hullArea <= 0) continue;
+
+    const solidity = count / hullArea;
+    if (solidity < 0.78) continue;
+
+    const quadPts = reduceHullToQuad(hull);
+    const quadArea = polygonArea(quadPts);
+    if (quadArea / totalPixels < 0.16) continue;
+
+    const ordered = orderQuadCorners(
+      quadPts.map((p) => ({
+        x: Math.min(0.99, Math.max(0.01, p.x / w)),
+        y: Math.min(0.99, Math.max(0.01, p.y / h)),
+      }))
+    );
+
+    if (!isSaneDocumentQuad(ordered)) continue;
+
+    const distFromCenter =
+      Math.hypot(sumX / count - cxTarget, sumY / count - cyTarget) /
+      Math.hypot(cxTarget, cyTarget);
+
+    const score =
+      solidity * 2.5 +
+      (touchesCenter ? 1.4 : 0) +
+      (1 - distFromCenter) * 1.0 +
+      Math.min(0.9, areaRatio);
+
+    if (!best || score > best.score) {
+      best = { quad: ordered, score };
+    }
+  }
+
+  return best;
+}
+
+function isSaneDocumentQuad(q: Quad): boolean {
+  const pts = [q.tl, q.tr, q.br, q.bl];
+  for (let i = 0; i < 4; i++) {
+    const prev = pts[(i + 3) % 4];
+    const curr = pts[i];
+    const next = pts[(i + 1) % 4];
+
+    const v1x = prev.x - curr.x;
+    const v1y = prev.y - curr.y;
+    const v2x = next.x - curr.x;
+    const v2y = next.y - curr.y;
+    const len1 = Math.hypot(v1x, v1y);
+    const len2 = Math.hypot(v2x, v2y);
+
+    if (len1 < 0.18 || len2 < 0.18) return false;
+
+    const cos = (v1x * v2x + v1y * v2y) / (len1 * len2);
+    // Corner angles must be between ~45° and ~135° (rejects wild skewed triangles)
+    if (Math.abs(cos) > 0.72) return false;
+  }
+  return true;
+}
+
+function isPointInQuad(px: number, py: number, q: Quad): boolean {
+  const pts = [q.tl, q.tr, q.br, q.bl];
+  for (let i = 0; i < 4; i++) {
+    const a = pts[i];
+    const b = pts[(i + 1) % 4];
+    const cross = (b.x - a.x) * (py - a.y) - (b.y - a.y) * (px - a.x);
+    if (cross < 0) return false;
+  }
+  return true;
 }
 
 function computeOtsuThreshold(values: Uint8Array): number {
