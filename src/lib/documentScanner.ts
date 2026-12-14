@@ -408,9 +408,9 @@ export function warpDocument(
 
 /**
  * Studio-grade document enhancement pipeline:
- * 1) Illumination & white-balance flattening (removes phone shadows & yellow cast)
- * 2) Chroma-protected ink darkening (pure white paper + crisp, rich ink)
- * 3) Noise-gated 3x3 unsharp mask (restores razor-sharp text edges)
+ * 1) Full-range shadow removal (removes deep phone/hand shadows without turning them black)
+ * 2) Faint-ink preservation (keeps light pen strokes dark instead of clipping them to white)
+ * 3) Noise-gated 3x3 unsharp mask for crisp handwriting and printed text
  *
  * `darkness` ranges from -2 (lighter) to +2 (darker ink), default 0.
  */
@@ -438,7 +438,7 @@ export function applyScanFilter(
   const dst = outImg.data;
   const total = w * h;
 
-  // 1. AUTO COLOR: Safe white-balance + gentle levels + mild sharpening (great for IDs/photos)
+  // 1. AUTO COLOR: Safe white-balance + shadow lift for IDs & photos
   if (filter === 'enhance') {
     const rHist = new Int32Array(256);
     const gHist = new Int32Array(256);
@@ -450,15 +450,15 @@ export function applyScanFilter(
       bHist[src[idx + 2]]++;
     }
 
-    const rLow = Math.max(0, findPercentile(rHist, total, 0.015) + Math.round(darkness * 5));
-    const gLow = Math.max(0, findPercentile(gHist, total, 0.015) + Math.round(darkness * 5));
-    const bLow = Math.max(0, findPercentile(bHist, total, 0.015) + Math.round(darkness * 5));
+    const rLow = Math.max(0, findPercentile(rHist, total, 0.01) + Math.round(darkness * 4));
+    const gLow = Math.max(0, findPercentile(gHist, total, 0.01) + Math.round(darkness * 4));
+    const bLow = Math.max(0, findPercentile(bHist, total, 0.01) + Math.round(darkness * 4));
 
     const rHigh = Math.min(255, Math.max(rLow + 45, findPercentile(rHist, total, 0.985)));
     const gHigh = Math.min(255, Math.max(gLow + 45, findPercentile(gHist, total, 0.985)));
     const bHigh = Math.min(255, Math.max(bLow + 45, findPercentile(bHist, total, 0.985)));
 
-    const gamma = Math.max(0.85, 1.15 + darkness * 0.14);
+    const gamma = Math.max(0.85, 1.08 + darkness * 0.12);
     const rLut = buildLevelsLUT(rLow, rHigh, gamma);
     const gLut = buildLevelsLUT(gLow, gHigh, gamma);
     const bLut = buildLevelsLUT(bLow, bHigh, gamma);
@@ -471,39 +471,39 @@ export function applyScanFilter(
       dst[idx + 3] = 255;
     }
 
-    applyUnsharpMaskRGB(dst, w, h, 0.55, 5);
+    applyUnsharpMaskRGB(dst, w, h, 0.5, 5);
     outCtx.putImageData(outImg, 0, 0);
     return outCanvas;
   }
 
   // Illumination-normalized filters (Magic Doc, Dark Notes, Clean Gray, Crisp B&W)
-  const { data: bg, paperFloor } = buildIlluminationMap(warpedCanvas);
+  const { data: bg } = buildIlluminationMap(warpedCanvas);
+  const MIN_BG = 22; // Low floor so deep hand/phone shadows flatten cleanly to white
 
-  // 2. CRISP B&W: Normalize -> Sharpen thin strokes FIRST -> Smooth anti-aliased B&W curve
+  // 2. CRISP B&W: Shadow-free laser black & white that keeps faint pen readable
   if (filter === 'bw') {
     const inkBuf = new Uint8Array(total);
     for (let i = 0; i < total; i++) {
       const idx = i * 4;
-      const bgR = Math.max(bg[idx], paperFloor[0]);
-      const bgG = Math.max(bg[idx + 1], paperFloor[1]);
-      const bgB = Math.max(bg[idx + 2], paperFloor[2]);
+      const bgR = Math.max(bg[idx], MIN_BG);
+      const bgG = Math.max(bg[idx + 1], MIN_BG);
+      const bgB = Math.max(bg[idx + 2], MIN_BG);
 
       const nr = Math.min(255, (src[idx] * 255) / bgR);
       const ng = Math.min(255, (src[idx + 1] * 255) / bgG);
       const nb = Math.min(255, (src[idx + 2] * 255) / bgB);
 
-      // Weight darkest channel so blue/red pens turn crisp black instead of fading
       const luma = 0.299 * nr + 0.587 * ng + 0.114 * nb;
       const minCh = nr < ng ? (nr < nb ? nr : nb) : ng < nb ? ng : nb;
-      inkBuf[i] = Math.round(luma * 0.62 + minCh * 0.38);
+      inkBuf[i] = Math.round(luma * 0.6 + minCh * 0.4);
     }
 
-    // Sharpen before thresholding so thin pen strokes never break apart
-    const sharpInk = unsharpMaskGray(inkBuf, w, h, 0.95, 4);
+    const sharpInk = unsharpMaskGray(inkBuf, w, h, 1.0, 3);
 
-    const whiteCut = Math.min(242, Math.max(198, Math.round(224 + darkness * 7)));
-    const blackCut = Math.max(110, whiteCut - 64);
-    const bwLut = buildLevelsLUT(blackCut, whiteCut, 1.35);
+    // Higher whiteCut preserves faint handwriting at the top of the page
+    const whiteCut = Math.min(249, Math.max(215, Math.round(237 + darkness * 5)));
+    const blackCut = Math.max(120, whiteCut - 58);
+    const bwLut = buildLevelsLUT(blackCut, whiteCut, 1.45);
 
     for (let i = 0; i < total; i++) {
       const v = bwLut[sharpInk[i]];
@@ -518,18 +518,18 @@ export function applyScanFilter(
     return outCanvas;
   }
 
-  // 3. CLEAN GRAY: Shadow-free smooth monochrome + crisp text sharpening
+  // 3. CLEAN GRAY: Shadow-free smooth photocopy look
   if (filter === 'grayscale') {
-    const whiteCut = Math.min(246, Math.max(216, Math.round(234 - darkness * 4)));
-    const blackCut = Math.max(15, Math.round(36 + darkness * 10));
-    const grayLut = buildLevelsLUT(blackCut, whiteCut, Math.max(1.15, 1.85 + darkness * 0.25));
+    const whiteCut = Math.min(250, Math.max(225, Math.round(242 - darkness * 3)));
+    const blackCut = Math.max(12, Math.round(32 + darkness * 10));
+    const grayLut = buildLevelsLUT(blackCut, whiteCut, Math.max(1.2, 2.0 + darkness * 0.25));
 
     const grayBuf = new Uint8Array(total);
     for (let i = 0; i < total; i++) {
       const idx = i * 4;
-      const bgR = Math.max(bg[idx], paperFloor[0]);
-      const bgG = Math.max(bg[idx + 1], paperFloor[1]);
-      const bgB = Math.max(bg[idx + 2], paperFloor[2]);
+      const bgR = Math.max(bg[idx], MIN_BG);
+      const bgG = Math.max(bg[idx + 1], MIN_BG);
+      const bgB = Math.max(bg[idx + 2], MIN_BG);
 
       const nr = Math.min(255, (src[idx] * 255) / bgR);
       const ng = Math.min(255, (src[idx + 1] * 255) / bgG);
@@ -537,10 +537,10 @@ export function applyScanFilter(
 
       const luma = 0.299 * nr + 0.587 * ng + 0.114 * nb;
       const minCh = nr < ng ? (nr < nb ? nr : nb) : ng < nb ? ng : nb;
-      grayBuf[i] = grayLut[Math.round(luma * 0.78 + minCh * 0.22)];
+      grayBuf[i] = grayLut[Math.round(luma * 0.72 + minCh * 0.28)];
     }
 
-    const sharpGray = unsharpMaskGray(grayBuf, w, h, 0.75, 4);
+    const sharpGray = unsharpMaskGray(grayBuf, w, h, 0.85, 3);
     for (let i = 0; i < total; i++) {
       const v = sharpGray[i];
       const idx = i * 4;
@@ -554,21 +554,21 @@ export function applyScanFilter(
     return outCanvas;
   }
 
-  // 4. MAGIC DOC & 5. DARK NOTES: Chroma-preserving shadow removal + pure white paper + unsharp mask
+  // 4. MAGIC DOC & 5. DARK NOTES: Pure white paper + bold, readable handwriting
   const isNotes = filter === 'notes';
-  const blackPoint = Math.max(16, Math.round((isNotes ? 48 : 34) + darkness * 10));
-  const whitePoint = Math.min(244, Math.max(210, Math.round((isNotes ? 225 : 231) - darkness * 4)));
-  const gamma = Math.max(1.2, (isNotes ? 2.5 : 2.0) + darkness * 0.3);
-  const satBoost = isNotes ? 1.15 : 1.24;
-  const sharpenAmt = isNotes ? 1.05 : 0.8;
+  const blackPoint = Math.max(15, Math.round((isNotes ? 44 : 28) + darkness * 10));
+  const whitePoint = Math.min(249, Math.max(222, Math.round((isNotes ? 239 : 242) - darkness * 3)));
+  const gamma = Math.max(1.3, (isNotes ? 2.75 : 2.15) + darkness * 0.3);
+  const satBoost = isNotes ? 1.18 : 1.25;
+  const sharpenAmt = isNotes ? 1.1 : 0.85;
 
   const lumaLut = buildLevelsLUT(blackPoint, whitePoint, gamma);
 
   for (let i = 0; i < total; i++) {
     const idx = i * 4;
-    const bgR = Math.max(bg[idx], paperFloor[0]);
-    const bgG = Math.max(bg[idx + 1], paperFloor[1]);
-    const bgB = Math.max(bg[idx + 2], paperFloor[2]);
+    const bgR = Math.max(bg[idx], MIN_BG);
+    const bgG = Math.max(bg[idx + 1], MIN_BG);
+    const bgB = Math.max(bg[idx + 2], MIN_BG);
 
     const nr = Math.min(255, (src[idx] * 255) / bgR);
     const ng = Math.min(255, (src[idx + 1] * 255) / bgG);
@@ -579,8 +579,7 @@ export function applyScanFilter(
     const chroma = maxCh - minCh;
     const yOrig = 0.299 * nr + 0.587 * ng + 0.114 * nb;
 
-    // Protect colored stamps, blue pen, and highlighters while cleaning neutral paper to #FFFFFF
-    const chromaProtect = chroma <= 14 ? 0 : chroma >= 38 ? 1 : (chroma - 14) / 24;
+    const chromaProtect = chroma <= 12 ? 0 : chroma >= 34 ? 1 : (chroma - 12) / 22;
 
     if (yOrig >= whitePoint && chromaProtect === 0) {
       dst[idx] = 255;
@@ -590,12 +589,10 @@ export function applyScanFilter(
       continue;
     }
 
-    // Weight darkest channel slightly so blue/red pen ink gets crisp, deep contrast
-    const inkIdx = Math.min(255, Math.max(0, Math.round(yOrig * 0.72 + minCh * 0.28)));
+    const inkIdx = Math.min(255, Math.max(0, Math.round(yOrig * 0.68 + minCh * 0.32)));
     const yNew = lumaLut[inkIdx];
 
-    // Fade residual paper tint out smoothly as brightness approaches whitePoint
-    const paperProximity = yOrig <= whitePoint - 20 ? 1 : Math.max(0, (whitePoint - yOrig) / 20);
+    const paperProximity = yOrig <= whitePoint - 18 ? 1 : Math.max(0, (whitePoint - yOrig) / 18);
     const colorKeep = Math.max(chromaProtect, paperProximity);
     const ratio = (yNew / Math.max(20, yOrig)) * satBoost * colorKeep;
 
@@ -603,7 +600,6 @@ export function applyScanFilter(
     let outG = yNew + (ng - yOrig) * ratio;
     let outB = yNew + (nb - yOrig) * ratio;
 
-    // Smooth blend to pure white for near-white low-chroma pixels (prevents blocky edges)
     if (yOrig >= whitePoint && chromaProtect > 0) {
       outR = 255 * (1 - chromaProtect) + outR * chromaProtect;
       outG = 255 * (1 - chromaProtect) + outG * chromaProtect;
@@ -616,7 +612,7 @@ export function applyScanFilter(
     dst[idx + 3] = 255;
   }
 
-  applyUnsharpMaskRGB(dst, w, h, sharpenAmt, 4);
+  applyUnsharpMaskRGB(dst, w, h, sharpenAmt, 3);
   outCtx.putImageData(outImg, 0, 0);
   return outCanvas;
 }
@@ -726,19 +722,18 @@ function unsharpMaskGray(
 
 /**
  * Estimates smooth blank-paper lighting across the page (ignoring all ink/text)
- * using morphological dilation + 3-pass box blur (Gaussian approximation).
+ * with a tighter dilation radius so sharp hand/phone shadows track accurately.
  */
 function buildIlluminationMap(canvas: HTMLCanvasElement): {
   data: Uint8ClampedArray;
-  paperFloor: [number, number, number];
 } {
   const w = canvas.width;
   const h = canvas.height;
 
-  const smallMax = 128;
+  const smallMax = 140;
   const scale = Math.min(1, smallMax / Math.max(w, h));
-  const sw = Math.max(28, Math.round(w * scale));
-  const sh = Math.max(28, Math.round(h * scale));
+  const sw = Math.max(32, Math.round(w * scale));
+  const sh = Math.max(32, Math.round(h * scale));
 
   const small = document.createElement('canvas');
   small.width = sw;
@@ -760,49 +755,36 @@ function buildIlluminationMap(canvas: HTMLCanvasElement): {
     bCh[i] = d[idx + 2];
   }
 
-  // Dilate removes dark ink strokes; 3 box-blur passes yield a smooth shadow gradient
-  const dilateR = Math.max(4, Math.round(Math.min(sw, sh) * 0.055));
-  const blurR = 3;
+  // Tighter dilation tracks steep shadow edges cleanly while still erasing pen strokes
+  const dilateR = Math.max(2, Math.round(Math.min(sw, sh) * 0.028));
+  const blurR = 2;
   const rSmooth = boxBlurGray(
-    boxBlurGray(boxBlurGray(dilateGray(rCh, sw, sh, dilateR), sw, sh, blurR), sw, sh, blurR),
+    boxBlurGray(dilateGray(rCh, sw, sh, dilateR), sw, sh, blurR),
     sw,
     sh,
     blurR
   );
   const gSmooth = boxBlurGray(
-    boxBlurGray(boxBlurGray(dilateGray(gCh, sw, sh, dilateR), sw, sh, blurR), sw, sh, blurR),
+    boxBlurGray(dilateGray(gCh, sw, sh, dilateR), sw, sh, blurR),
     sw,
     sh,
     blurR
   );
   const bSmooth = boxBlurGray(
-    boxBlurGray(boxBlurGray(dilateGray(bCh, sw, sh, dilateR), sw, sh, blurR), sw, sh, blurR),
+    boxBlurGray(dilateGray(bCh, sw, sh, dilateR), sw, sh, blurR),
     sw,
     sh,
     blurR
   );
 
-  const rHist = new Int32Array(256);
-  const gHist = new Int32Array(256);
-  const bHist = new Int32Array(256);
   for (let i = 0; i < n; i++) {
     const idx = i * 4;
     d[idx] = rSmooth[i];
     d[idx + 1] = gSmooth[i];
     d[idx + 2] = bSmooth[i];
     d[idx + 3] = 255;
-    rHist[rSmooth[i]]++;
-    gHist[gSmooth[i]]++;
-    bHist[bSmooth[i]]++;
   }
   sCtx.putImageData(sImg, 0, 0);
-
-  // Floor prevents large dark graphics/photos from being over-brightened
-  const paperFloor: [number, number, number] = [
-    Math.max(45, Math.round(findPercentile(rHist, n, 0.88) * 0.52)),
-    Math.max(45, Math.round(findPercentile(gHist, n, 0.88) * 0.52)),
-    Math.max(45, Math.round(findPercentile(bHist, n, 0.88) * 0.52)),
-  ];
 
   const full = document.createElement('canvas');
   full.width = w;
@@ -814,7 +796,6 @@ function buildIlluminationMap(canvas: HTMLCanvasElement): {
 
   return {
     data: fCtx.getImageData(0, 0, w, h).data,
-    paperFloor,
   };
 }
 
